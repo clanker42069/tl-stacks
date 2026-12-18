@@ -138,7 +138,7 @@ contract TLAuctionHouseTest is Test, ITLAuctionHouseEvents {
 
     function setUp() public {
         cl = new CreatorLookup();
-        rl = new RoyaltyLookup(address(this));
+        rl = new RoyaltyLookup();
         ah = new TLAuctionHouse(address(this), address(0));
         basis = ah.BASIS();
         ah.setProtocolFeeSettings(tl, feePerc);
@@ -6428,8 +6428,9 @@ contract TLAuctionHouseTest is Test, ITLAuctionHouseEvents {
         _listBidAndEnd(address(bad), 1, ben, anon, chris, 1 ether);
         Listing memory l = ah.getListing(address(bad), 1);
 
-        // both the creator lookup (`owner`) and royalty lookup (`royaltyInfo`) burn all gas given to them, so the
-        // nft contract blocks settlement, just as it could by blocking transfers
+        // the creator lookup (`owner`) burns all gas given to it, leaving too little to forward the royalty
+        // lookup's fixed budget, so the nft contract blocks settlement, just as it could by blocking transfers.
+        // (`royaltyInfo` burns gas too, but only ever gets `royaltyLookupGasLimit`.)
         bad.setContractOwnerMode(BadERC721.ContractOwnerMode.BURN_GAS);
         vm.expectRevert();
         ah.settleAuction{gas: 10_000_000}(address(bad), 1);

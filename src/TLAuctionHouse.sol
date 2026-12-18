@@ -48,12 +48,14 @@ contract TLAuctionHouse is
     uint256 public constant MAX_AUCTION_DURATION = 30 days; // initial duration only; anti-snipe extensions may exceed it
     uint256 public constant SETTLEMENT_GRACE_PERIOD = 7 days; // bidder cancellation delay after an auction ends
     uint256 public constant SELLER_SETTLEMENT_GRACE_PERIOD = 30 days; // seller cancellation delay after an auction ends
+    uint256 public constant ROYALTY_LOOKUP_GAS_OVERHEAD = 10_000; // headroom for the call itself (cold access, encoding) when checking the royalty lookup budget
 
     /////////////////////////////////////////////////////////////////////
     // STORAGE
     /////////////////////////////////////////////////////////////////////
 
     uint256 public payoutGasLimit = 1e5; // per-call gas allowance for automatic ETH payouts and bid refunds
+    uint256 public royaltyLookupGasLimit = 2e5; // fixed gas budget forwarded to the royalty lookup (HEX-001)
     uint56 private _id; // listing id (checked increment, so it can never wrap)
     address public protocolFeeReceiver; // receives protocol fee
     uint256 public protocolFeeBps; // basis points for protocol fee
@@ -99,7 +101,8 @@ contract TLAuctionHouse is
     error InvalidBuyNowPrice();
     error AmountTooLarge(); // prices and bids are stored as uint128
     error TimestampTooLarge(); // times and durations are stored as uint40
-    error InsufficientGasForRoyalty(); // royalty lookup ran out of gas because the caller supplied too little
+    error InsufficientGasForRoyalty(); // not enough gas left to forward the full royalty lookup budget
+    error InvalidRoyaltyLookupGasLimit();
 
     /////////////////////////////////////////////////////////////////////
     // CONSTRUCTOR
@@ -617,6 +620,20 @@ contract TLAuctionHouse is
         emit PayoutGasLimitUpdated(previousGasLimit, newPayoutGasLimit);
     }
 
+    /// @notice Set the fixed gas budget forwarded to the royalty lookup on every sale and royalty preview.
+    /// @dev Requires owner and a nonzero limit. May be changed while paused.
+    ///      The lookup always receives exactly this much gas: a sale reverts with `InsufficientGasForRoyalty` unless
+    ///      the full budget can be forwarded, so the transaction sender cannot starve the lookup into reporting no
+    ///      royalty (HEX-001). A lookup that fails within the budget pays no royalty. Raising the limit raises the
+    ///      gas every sale must carry; the owner is responsible for choosing a practical budget.
+    /// @param newRoyaltyLookupGasLimit The gas budget for each royalty lookup call
+    function setRoyaltyLookupGasLimit(uint256 newRoyaltyLookupGasLimit) external onlyOwner {
+        if (newRoyaltyLookupGasLimit == 0) revert InvalidRoyaltyLookupGasLimit();
+        uint256 previousGasLimit = royaltyLookupGasLimit;
+        royaltyLookupGasLimit = newRoyaltyLookupGasLimit;
+        emit RoyaltyLookupGasLimitUpdated(previousGasLimit, newRoyaltyLookupGasLimit);
+    }
+
     /// @notice Function to set the protocol fee settings
     /// @dev Requires owner
     /// @dev The new protocol fee bps cannot exceed `MAX_PROTOCOL_FEE_BPS`
@@ -729,7 +746,9 @@ contract TLAuctionHouse is
 
     /// @notice Function to get the royalty amounts that will be paid on a secondary sale
     /// @dev Capped the same way as royalties paid out on a sale (see `_capRoyalties`). A royalty payable to this
-    ///      contract is omitted because it owns listed NFTs only while they are in escrow.
+    ///      contract is omitted because it owns listed NFTs only while they are in escrow. The lookup gets the same
+    ///      fixed gas budget as on a sale, so the preview matches settlement; reverts with `InsufficientGasForRoyalty`
+    ///      if the call does not carry enough gas to forward that budget.
     /// @param nftAddress The nft contract address
     /// @param tokenId The nft token id
     /// @param value The value to check against
@@ -739,7 +758,8 @@ contract TLAuctionHouse is
         returns (address payable[] memory, uint256[] memory)
     {
         if (address(royaltyLookup).code.length == 0) return (new address payable[](0), new uint256[](0));
-        try royaltyLookup.getRoyaltyView(nftAddress, tokenId, value) returns (
+        uint256 gasLimit = _checkRoyaltyLookupGas();
+        try royaltyLookup.getRoyaltyView{gas: gasLimit}(nftAddress, tokenId, value) returns (
             address payable[] memory recipients, uint256[] memory amounts
         ) {
             return _capRoyalties(recipients, amounts, value);
@@ -1017,28 +1037,32 @@ contract TLAuctionHouse is
         }
     }
 
+    /// @notice Internal function to check that the full royalty lookup budget can be forwarded
+    /// @dev HEX-001. Under EIP-150 a call receives at most 63/64 of the gas available at that point, so a sender
+    ///      could otherwise pick a transaction gas limit that starves the lookup and settle the sale as "no royalty".
+    ///      Requiring `limit + limit / 63` plus call overhead up front guarantees the lookup gets exactly `limit`,
+    ///      so whether it succeeds no longer depends on the sender's gas choice.
+    /// @return gasLimit The gas budget to forward
+    function _checkRoyaltyLookupGas() private view returns (uint256 gasLimit) {
+        gasLimit = royaltyLookupGasLimit;
+        if (gasleft() < gasLimit + gasLimit / 63 + ROYALTY_LOOKUP_GAS_OVERHEAD) revert InsufficientGasForRoyalty();
+    }
+
     /// @notice Internal function to determine royalties before transferring the NFT
-    /// @dev Royalties are capped by `_capRoyalties`. An unset (codeless) royalty lookup disables royalties, and a
-    ///      reverting lookup pays no royalty. `RoyaltyLookup` handles engine failures and the ERC-2981 fallback.
+    /// @dev Royalties are capped by `_capRoyalties`. An unset (codeless) royalty lookup disables royalties. The lookup
+    ///      gets a fixed gas budget (see `_checkRoyaltyLookupGas`), and one that fails within it pays no royalty.
     function _quoteRoyalties(address nftAddress, uint256 tokenId, uint256 value)
         private
         returns (address payable[] memory recipients, uint256[] memory amounts)
     {
         if (address(royaltyLookup).code.length == 0) return (recipients, amounts);
-        uint256 gasBefore = gasleft();
-        try royaltyLookup.getRoyalty(nftAddress, tokenId, value) returns (
+        uint256 gasLimit = _checkRoyaltyLookupGas();
+        try royaltyLookup.getRoyalty{gas: gasLimit}(nftAddress, tokenId, value) returns (
             address payable[] memory r, uint256[] memory a
         ) {
             return _capRoyalties(r, a, value);
-        } catch (bytes memory reason) {
-            // HEX-001: a lookup that ran out of gas because the caller supplied too little must not settle as
-            // "no royalty". EIP-150 leaves this frame ~1/64 of `gasBefore` when the callee used everything it got.
-            // A starved inner call (reported by RoyaltyLookup) is bubbled up the same way.
-            if (gasleft() <= gasBefore / 63) revert InsufficientGasForRoyalty();
-            if (reason.length == 4 && bytes4(reason) == InsufficientGasForRoyalty.selector) {
-                revert InsufficientGasForRoyalty();
-            }
-            // otherwise a genuinely failing lookup still falls through to no royalty
+        } catch {
+            // the lookup had its full budget, so this is a genuine failure rather than a starved call: no royalty
         }
     }
 

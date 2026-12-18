@@ -7,7 +7,8 @@ import {RoyaltyLookup} from "src/helpers/RoyaltyLookup.sol";
 import {IRoyaltyLookup} from "src/helpers/IRoyaltyLookup.sol";
 import {TLStacks721} from "src/TLStacks721.sol";
 import {TLStacks1155} from "src/TLStacks1155.sol";
-import {ListingType, Listing, ListingConfig} from "src/utils/TLAuctionHouseUtils.sol";
+import {ListingType, Listing, ListingConfig, ITLAuctionHouseEvents} from "src/utils/TLAuctionHouseUtils.sol";
+import {Ownable} from "@openzeppelin-contracts-5.6.1/access/Ownable.sol";
 import {DropType, DropErrors} from "src/utils/CommonUtils.sol";
 import {Drop as Drop721} from "src/utils/TLStacks721Utils.sol";
 import {Drop as Drop1155} from "src/utils/TLStacks1155Utils.sol";
@@ -73,7 +74,8 @@ contract RevertingLookup is IRoyaltyLookup {
     }
 }
 
-/// @dev an NFT whose ERC-2981 answer costs a fixed amount of gas, or reverts outright when burn is uint256 max
+/// @dev an NFT whose ERC-2981 answer costs a fixed amount of gas. Two sentinel `burn` values make it fail instead:
+///      uint256 max reverts cheaply, uint256 max - 1 hits INVALID and burns all forwarded gas
 contract RoyaltyNft is ERC721, GasBurner {
     address public immutable payee;
     uint256 public immutable burn;
@@ -89,11 +91,18 @@ contract RoyaltyNft is ERC721, GasBurner {
 
     function royaltyInfo(uint256, uint256 value) external view returns (address, uint256) {
         if (burn == type(uint256).max) revert("no royalty for you");
+        if (burn == type(uint256).max - 1) {
+            assembly {
+                invalid()
+            }
+        }
         _burnGas(burn);
         return (payee, value / 10);
     }
 }
 
+/// @dev HEX-001: the royalty lookup gets a fixed gas budget, and a sale that can't forward all of it reverts, so the
+///      gas a sender picks can make a sale revert but never makes it settle without the royalty
 contract RoyaltyStarvationTest is Test {
     TLAuctionHouse ah;
     RoyaltyNft nft;
@@ -102,8 +111,6 @@ contract RoyaltyStarvationTest is Test {
     address bidder = address(0xB1D);
     address payable artist = payable(address(0xA7));
 
-    uint256 constant BURN = 20_000_000; // successful lookup cost
-    uint256 constant STARVED_GAS = 15_000_000; // forwards < BURN, yet leaves ~1/64 (~230k) to finish the sale
     uint256 constant PRICE = 10 ether;
 
     function setUp() public {
@@ -144,52 +151,130 @@ contract RoyaltyStarvationTest is Test {
         vm.warp(block.timestamp + 2 days);
     }
 
-    /// @dev HEX-001: a settler can no longer starve the lookup into a zero-royalty settlement
-    function test_starvedLookup_settleReverts() public {
-        _nft(0);
-        ah.setRoyaltyLookup(address(new GasHungryLookup(artist, BURN)));
-        _endedAuction();
-
-        vm.expectRevert(TLAuctionHouse.InsufficientGasForRoyalty.selector);
-        ah.settleAuction{gas: STARVED_GAS}(address(nft), 1);
-
-        // with enough gas the same sale settles and pays the royalty
-        ah.settleAuction{gas: 40_000_000}(address(nft), 1);
-        assertEq(artist.balance, 1 + PRICE / 10, "royalty not paid");
-        assertEq(nft.ownerOf(1), bidder);
+    /// @dev royalty paid now or credited for a later claim; either way it was not skipped
+    function _royaltyOwed() internal view returns (uint256) {
+        return artist.balance - 1 + ah.claimableFunds(artist, address(0));
     }
 
-    function test_starvedLookup_buyNowReverts() public {
-        _nft(0);
-        ah.setRoyaltyLookup(address(new GasHungryLookup(artist, BURN)));
+    /// @dev Sweeps the settler's gas across the point where the lookup budget stops fitting. Every attempt either
+    ///      reverts or pays the royalty; none settles without it.
+    function test_settle_gasSweepNeverSkipsRoyalty() public {
+        _nft(20_000); // a realistic ERC-2981 cost, well inside the default budget
+        ah.setRoyaltyLookup(address(new RoyaltyLookup()));
+        _endedAuction();
+
+        uint256 snap = vm.snapshotState();
+        uint256 settled;
+        uint256 reverted;
+        for (uint256 g = 60_000; g <= 700_000; g += 4_000) {
+            vm.revertToState(snap);
+            (bool ok,) = address(ah).call{gas: g}(abi.encodeCall(TLAuctionHouse.settleAuction, (address(nft), 1)));
+            if (ok) {
+                ++settled;
+                assertEq(_royaltyOwed(), PRICE / 10, "settled without the royalty");
+            } else {
+                ++reverted;
+            }
+        }
+        assertGt(settled, 0, "sweep never reached a settling gas amount");
+        assertGt(reverted, 0, "sweep never reached a reverting gas amount");
+    }
+
+    function test_buyNow_gasSweepNeverSkipsRoyalty() public {
+        _nft(20_000);
+        ah.setRoyaltyLookup(address(new RoyaltyLookup()));
         vm.prank(seller);
         ah.list(_cfg(ListingType.BUY_NOW));
         uint256 lid = ah.getListing(address(nft), 1).id;
+        bytes memory data = abi.encodeCall(TLAuctionHouse.buyNow, (address(nft), 1, bidder, address(0), PRICE, lid));
 
-        vm.prank(bidder);
-        vm.expectRevert(TLAuctionHouse.InsufficientGasForRoyalty.selector);
-        ah.buyNow{value: PRICE, gas: STARVED_GAS}(address(nft), 1, bidder, address(0), PRICE, lid);
-
-        vm.prank(bidder);
-        ah.buyNow{value: PRICE, gas: 40_000_000}(address(nft), 1, bidder, address(0), PRICE, lid);
-        assertEq(artist.balance, 1 + PRICE / 10, "royalty not paid");
+        uint256 snap = vm.snapshotState();
+        uint256 bought;
+        uint256 reverted;
+        for (uint256 g = 60_000; g <= 700_000; g += 4_000) {
+            vm.revertToState(snap);
+            vm.prank(bidder);
+            (bool ok,) = address(ah).call{value: PRICE, gas: g}(data);
+            if (ok) {
+                ++bought;
+                assertEq(_royaltyOwed(), PRICE / 10, "bought without the royalty");
+            } else {
+                ++reverted;
+            }
+        }
+        assertGt(bought, 0, "sweep never reached a succeeding gas amount");
+        assertGt(reverted, 0, "sweep never reached a reverting gas amount");
     }
 
-    /// @dev a starved ERC-2981 call inside RoyaltyLookup is reported by RoyaltyLookup and bubbled by the auction
-    ///      house, even though the auction house itself still has more than 1/63 of its gas left
-    function test_starvedInnerErc2981_bubbles() public {
-        _nft(BURN);
-        ah.setRoyaltyLookup(address(new RoyaltyLookup(address(this)))); // no engine: direct ERC-2981
+    /// @dev just below the budget check, a sale reverts with the dedicated error rather than running the lookup
+    function test_insufficientGasForBudget_reverts() public {
+        _nft(0);
+        ah.setRoyaltyLookup(address(new RoyaltyLookup()));
+        ah.setRoyaltyLookupGasLimit(5_000_000);
         _endedAuction();
 
         vm.expectRevert(TLAuctionHouse.InsufficientGasForRoyalty.selector);
-        ah.settleAuction{gas: STARVED_GAS}(address(nft), 1);
+        ah.settleAuction{gas: 4_000_000}(address(nft), 1);
 
-        ah.settleAuction{gas: 40_000_000}(address(nft), 1);
-        assertEq(artist.balance, 1 + PRICE / 10, "royalty not paid");
+        ah.settleAuction{gas: 6_000_000}(address(nft), 1);
+        assertEq(_royaltyOwed(), PRICE / 10);
     }
 
-    /// @dev a genuinely broken lookup still falls through to "no royalty" when gas is ample
+    /// @dev the preview applies the same budget check as settlement
+    function test_getRoyalty_insufficientGasForBudget_reverts() public {
+        _nft(0);
+        ah.setRoyaltyLookup(address(new RoyaltyLookup()));
+        ah.setRoyaltyLookupGasLimit(5_000_000);
+        vm.expectRevert(TLAuctionHouse.InsufficientGasForRoyalty.selector);
+        ah.getRoyalty{gas: 4_000_000}(address(nft), 1, PRICE);
+        (address payable[] memory r, uint256[] memory a) = ah.getRoyalty{gas: 6_000_000}(address(nft), 1, PRICE);
+        assertEq(r[0], artist);
+        assertEq(a[0], PRICE / 10);
+    }
+
+    /// @dev a lookup that needs more than the budget pays no royalty however much gas the sender brings, and the
+    ///      owner can raise the budget to cover it
+    function test_lookupOverBudget_paysNoRoyalty_untilBudgetRaised() public {
+        _nft(300_000);
+        ah.setRoyaltyLookup(address(new RoyaltyLookup()));
+
+        (, uint256[] memory a) = ah.getRoyalty{gas: 30_000_000}(address(nft), 1, PRICE);
+        assertEq(a.length, 0, "over-budget lookup should give no royalty");
+
+        uint256 snap = vm.snapshotState();
+        _endedAuction();
+        ah.settleAuction{gas: 30_000_000}(address(nft), 1);
+        assertEq(_royaltyOwed(), 0, "over-budget lookup should pay no royalty");
+
+        vm.revertToState(snap);
+        ah.setRoyaltyLookupGasLimit(1_000_000);
+        _endedAuction();
+        ah.settleAuction(address(nft), 1);
+        assertEq(_royaltyOwed(), PRICE / 10, "raised budget should pay the royalty");
+    }
+
+    /// @dev a gas-hungry lookup contract is held to the same budget
+    function test_gasHungryLookup_paysNoRoyalty() public {
+        _nft(0);
+        ah.setRoyaltyLookup(address(new GasHungryLookup(artist, 20_000_000)));
+        _endedAuction();
+        ah.settleAuction{gas: 40_000_000}(address(nft), 1);
+        assertEq(_royaltyOwed(), 0);
+        assertEq(nft.ownerOf(1), bidder);
+    }
+
+    /// @dev regression: an ERC-2981 call that fails by burning all its gas (INVALID here; a state write under
+    ///      STATICCALL behaves the same) settles with no royalty instead of reverting every sale
+    function test_allGasErc2981Failure_settles() public {
+        _nft(type(uint256).max - 1);
+        ah.setRoyaltyLookup(address(new RoyaltyLookup()));
+        _endedAuction();
+        ah.settleAuction(address(nft), 1);
+        assertEq(_royaltyOwed(), 0);
+        assertEq(nft.ownerOf(1), bidder);
+    }
+
+    /// @dev a genuinely broken lookup still falls through to "no royalty"
     function test_revertingLookup_fallsThrough() public {
         _nft(0);
         ah.setRoyaltyLookup(address(new RevertingLookup()));
@@ -203,22 +288,28 @@ contract RoyaltyStarvationTest is Test {
     /// @dev a reverting ERC-2981 implementation behind RoyaltyLookup also still falls through
     function test_revertingErc2981_fallsThrough() public {
         _nft(type(uint256).max);
-        ah.setRoyaltyLookup(address(new RoyaltyLookup(address(this))));
+        ah.setRoyaltyLookup(address(new RoyaltyLookup()));
         _endedAuction();
         ah.settleAuction(address(nft), 1);
         assertEq(artist.balance, 1, "no royalty expected");
         assertEq(payout.balance, 1 + PRICE);
     }
 
-    /// @dev RoyaltyLookup reports starvation directly too
-    function test_royaltyLookup_starvedReverts() public {
-        _nft(BURN);
-        RoyaltyLookup rl = new RoyaltyLookup(address(this));
-        vm.expectRevert(RoyaltyLookup.InsufficientGasForRoyalty.selector);
-        rl.getRoyalty{gas: STARVED_GAS}(address(nft), 1, PRICE);
-        (address payable[] memory r, uint256[] memory a) = rl.getRoyalty{gas: 40_000_000}(address(nft), 1, PRICE);
-        assertEq(r[0], artist);
-        assertEq(a[0], PRICE / 10);
+    function test_setRoyaltyLookupGasLimit() public {
+        assertEq(ah.royaltyLookupGasLimit(), 2e5);
+
+        vm.expectEmit(address(ah));
+        emit ITLAuctionHouseEvents.RoyaltyLookupGasLimitUpdated(2e5, 250_000);
+        ah.setRoyaltyLookupGasLimit(250_000);
+        assertEq(ah.royaltyLookupGasLimit(), 250_000);
+
+        vm.expectRevert(TLAuctionHouse.InvalidRoyaltyLookupGasLimit.selector);
+        ah.setRoyaltyLookupGasLimit(0);
+
+        address hacker = address(0xBAD);
+        vm.prank(hacker);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, hacker));
+        ah.setRoyaltyLookupGasLimit(1);
     }
 }
 

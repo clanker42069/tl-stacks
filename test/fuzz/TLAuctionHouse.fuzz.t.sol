@@ -197,6 +197,7 @@ contract TLAuctionHouseFuzzTest is Test {
             quotes[i] = value / 1_000; // 0.1% each, so the budget never binds
         }
         royaltyLookup.setSchedule(recipients, quotes, false);
+        ah.setRoyaltyLookupGasLimit(1_000_000); // the mock reads up to 60 cold slots to build this schedule
 
         uint256 lid = _list(SECONDARY_TOKEN, ListingType.BUY_NOW, address(0), 0, 0, 0, value);
         _fund(buyer, address(0), value);

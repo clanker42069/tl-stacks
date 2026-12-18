@@ -73,6 +73,7 @@ struct ListingConfig {
 
 interface ITLAuctionHouseEvents {
     event PayoutGasLimitUpdated(uint256 previousGasLimit, uint256 newGasLimit);
+    event RoyaltyLookupGasLimitUpdated(uint256 previousGasLimit, uint256 newGasLimit);
     event ProtocolFeeUpdated(address indexed newProtocolFeeReceiver, uint256 indexed newProtocolFee);
     event ProtocolFeeRemoved(address indexed nftAddress, uint256 indexed tokenId);
     event CreatorLookupUpdated(address indexed prevCreatorLookup, address indexed newCreatorLookup);
